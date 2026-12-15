@@ -245,41 +245,74 @@ header {
     position: absolute;
 }
 
-@menu-main-gutter-width: 5px;
+header > div:has(> .main-menu) {
+    height: auto;
+}
+
 .main-menu {
     display: flex;
-    .menu-group {
-        width: 50%;
-    }
-    .btn-sm {
-        margin-top: 6px;
-    }
-}
-
-.filter-input {
-    margin: 4px 0;
-}
-
-header > div:has(.time-range-selector) {
-    height: @menu-height + 28px;
+    flex-wrap: wrap;
 
     .menu-group {
-        height: @menu-height + 28px;
+        flex: 1 1 240px;
+        min-width: 0;
+        height: auto;
+    }
+
+    .menu-group:first-child {
+        flex: 2 1 480px;
+        container-type: inline-size;
+
+        @container (min-width: 480px) {
+            .menu-content {
+                grid-template-columns: repeat(2, minmax(0, 1fr));
+            }
+
+            .time-range-selector:has(+ .filter-input) {
+                grid-column: 1 / -1;
+            }
+        }
     }
 
     .menu-content {
-        height: @menu-height - @menu-legend-height + 28px;
+        display: grid;
+        grid-template-columns: minmax(0, 1fr);
+        gap: 4px 8px;
+        padding: 4px 0;
+        height: auto;
+        align-items: center;
+
+        > label {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            white-space: nowrap;
+            margin: 0;
+            font-weight: normal;
+        }
+
+        > .btn.btn-sm {
+            justify-self: start;
+            height: 34px;
+        }
+    }
+
+    .filter-input {
+        width: 100%;
     }
 }
 
 .time-range-selector {
     position: relative;
-    max-width: calc(100vw - 32px);
-    padding-top: 3px;
+    min-width: 0;
 
     summary {
-        max-width: 100%;
-        padding: 1px 6px;
+        box-sizing: border-box;
+        width: 100%;
+        height: 34px;
+        padding: 6px 12px;
+        font-size: 14px;
+        text-align: left;
         overflow: hidden;
         text-overflow: ellipsis;
     }
