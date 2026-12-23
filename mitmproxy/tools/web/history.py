@@ -31,6 +31,7 @@ from mitmproxy.tools.web.group_snapshot import GroupStore
 from mitmproxy.tools.web.group_snapshot import Metadata
 from mitmproxy.tools.web.group_snapshot import SnapshotError
 from mitmproxy.tools.web.live_history import _metadata
+from mitmproxy.tools.web.live_history import display_fields
 from mitmproxy.tools.web.live_history import LiveIndex
 from mitmproxy.tools.web.live_history import LiveIndexError as LiveIndexError
 from mitmproxy.utils import asyncio_utils
@@ -448,6 +449,7 @@ def snapshot(
             if cancel.is_set():
                 raise sqlite.StorageError("History request cancelled")
             if matches:
+                row.update(display_fields(f))
                 row["highlighted"] = bool(query.highlight and query.highlight(f))
                 if isinstance(f, http.HTTPFlow):
                     request, response = f.request, f.response
@@ -1556,7 +1558,7 @@ class _Engine:
             except UnicodeEncodeError:
                 value = b"ordinary\0" + value.encode("utf-8", "surrogateescape")
         summary = {}
-        for key in "timestamp_created type sequence method host path status_code request_size response_size payload_version live highlighted".split():
+        for key in "timestamp_created type sequence method host path status_code request_size response_size payload_version live highlighted tls duration_ms error".split():
             item = row.get(key)
             if isinstance(item, str):
                 item = item[
@@ -2422,7 +2424,17 @@ class HistoryReader:
                 )
             finally:
                 reader.db.set_progress_handler(None, 0)
-        for row in page.get("rows", []):
+        # SQLite only projects the columns shared with archived flows.
+        visible = {row["id"]: row for row in page["rows"] if row["live"]}
+        if visible:
+            for item in live:
+                if item["id"] in visible:
+                    visible[item["id"]].update(
+                        tls=item["tls"],
+                        duration_ms=item["duration_ms"],
+                        error=item["error"],
+                    )
+        for row in page["rows"]:
             row["sequence"] = str(row["sequence"])
             row["cursor"] = [row["timestamp_created"], row["sequence"], row["id"]]
         return page

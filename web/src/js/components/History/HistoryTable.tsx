@@ -12,7 +12,12 @@ import {
     ROW_HEIGHT,
     scrollHeight,
 } from "../../history";
-import { fetchApi, formatSize, formatTimeStamp } from "../../utils";
+import {
+    fetchApi,
+    formatSize,
+    formatTimeDelta,
+    formatTimeStamp,
+} from "../../utils";
 import type { RootState } from "../../ducks";
 import { clearSelectedSummary, selectSummary } from "../../ducks/history";
 import Icon from "../common/Icon";
@@ -87,6 +92,12 @@ function cell(row: HistoricalSummary, column: string): string {
             return `${row.host ?? ""}${row.path ?? ""}` || "-";
         case "host":
             return row.host ?? "-";
+        case "tls":
+            return row.tls == null ? "-" : row.tls ? "Yes" : "No";
+        case "time":
+            return row.duration_ms == null
+                ? "-"
+                : formatTimeDelta(row.duration_ms);
         case "status":
             return row.status_code === null ? "-" : String(row.status_code);
         case "size":
@@ -806,7 +817,7 @@ export class PureHistoryTable extends React.Component<
 
     render() {
         const { count, top, height, loading, error } = this.state;
-        const { timeRange, search, highlight, selected, onSelect } = this.props;
+        const { timeRange, highlight, selected, onSelect } = this.props;
         const columns = this.props.columns.filter(
             (column) => column !== "quickactions",
         );
@@ -900,11 +911,14 @@ export class PureHistoryTable extends React.Component<
                             key={`${column}-${i}`}
                             title={row ? cell(row, column) : undefined}
                         >
-                            {row
-                                ? cell(row, column)
-                                : column === "path"
-                                  ? "Loading..."
-                                  : "-"}
+                            {row && cell(row, column)}
+                            {column === "status" && row?.error && (
+                                <Icon
+                                    name="warning"
+                                    className="text-danger"
+                                    title={row.error}
+                                />
+                            )}
                         </div>
                     ))}
                 </div>,
@@ -917,19 +931,14 @@ export class PureHistoryTable extends React.Component<
                         {!timeRange.ready
                             ? "Waiting for backend..."
                             : count === null
-                              ? "Loading history..."
+                              ? null
                               : this.grouped
                                 ? `${this.grouped.flows.toLocaleString()} flows in ${this.grouped.groups.toLocaleString()} ${this.grouped.groups === 1 ? "group" : "groups"}`
                                 : `${count.toLocaleString()} flows`}
                     </span>
-                    <span>
-                        {timeRange.grouping === "none"
-                            ? "Chronological order."
-                            : `Grouped by ${timeRange.grouping}. Members are chronological.`}{" "}
-                        Column sorting is unavailable.
-                    </span>
                     {timeRange.grouping !== "none" && (
                         <>
+                            <span>Grouped by {timeRange.grouping}.</span>
                             <button
                                 disabled={!timeRange.ready || loading}
                                 onClick={() => this.changeExpansion(true)}
@@ -944,19 +953,12 @@ export class PureHistoryTable extends React.Component<
                             </button>
                         </>
                     )}
-                    {search && (
-                        <span>
-                            Search shows LIVE matching flows only. Historical
-                            searching is unsupported.
-                        </span>
-                    )}
                     {highlight && (
                         <span>
                             Historical highlighting is unavailable; only live
                             matches are highlighted.
                         </span>
                     )}
-                    {loading && count !== null && <span>Loading...</span>}
                     {error && (
                         <span role="alert">
                             History could not be loaded: {error}.{" "}

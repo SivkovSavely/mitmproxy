@@ -100,6 +100,28 @@ afterEach(() => {
 });
 
 describe("virtual SQLite history", () => {
+    it("shows TLS, elapsed time and a disconnect alongside HTTP 200", async () => {
+        render(
+            <PureHistoryTable
+                {...props()}
+                columns={["tls", "time", "status"]}
+            />,
+        );
+        const data = page(0, 1);
+        Object.assign(data.rows[0], {
+            live: true,
+            tls: true,
+            duration_ms: 125,
+            error: "Client disconnected",
+        });
+        await respond(0, data);
+        expect(screen.getByText("Yes")).toBeInTheDocument();
+        expect(screen.getByText("125ms")).toBeInTheDocument();
+        expect(screen.getByText("200")).toHaveTextContent(
+            "Client disconnected",
+        );
+    });
+
     it("shows grouped filter resource errors without clearing the selected flow", async () => {
         const input = props();
         input.timeRange.grouping = "host";
@@ -1403,8 +1425,10 @@ describe("virtual SQLite history", () => {
         expect(requests[2].url.searchParams.get("mode")).toBe("relative");
         expect(requests[2].url.searchParams.has("offset")).toBe(false);
         expect(
-            screen.getByText(/LIVE matching flows only/),
-        ).toBeInTheDocument();
+            screen.queryByText(
+                /LIVE matching flows only|Chronological order|Loading\.\.\./,
+            ),
+        ).not.toBeInTheDocument();
         expect(
             screen.getByText(/Historical highlighting is unavailable/),
         ).toBeInTheDocument();

@@ -17,7 +17,10 @@ from collections import OrderedDict
 from contextlib import contextmanager
 from pathlib import Path
 
+from mitmproxy import dns
 from mitmproxy import http
+from mitmproxy import tcp
+from mitmproxy import udp
 
 MAX_VALUE = 1024 * 1024
 
@@ -36,6 +39,38 @@ def _value(value):
     return value, False
 
 
+def display_fields(flow):
+    start = flow.client_conn.timestamp_start
+    end = None
+    if isinstance(flow, http.HTTPFlow):
+        if flow.request:
+            start = flow.request.timestamp_start
+        if flow.response:
+            end = flow.response.timestamp_end
+        if flow.websocket:
+            end = flow.websocket.timestamp_end
+            if end is None and flow.websocket.messages:
+                end = flow.websocket.messages[-1].timestamp
+    elif isinstance(flow, tcp.TCPFlow):
+        end = flow.server_conn.timestamp_end
+    elif isinstance(flow, udp.UDPFlow) and flow.messages:
+        end = flow.messages[-1].timestamp
+    elif isinstance(flow, dns.DNSFlow) and flow.request:
+        start = flow.request.timestamp
+        if flow.response:
+            end = flow.response.timestamp
+    error = flow.error
+    if end is None and error:
+        end = error.timestamp
+    return {
+        "tls": flow.client_conn.tls_established,
+        "duration_ms": (end - start) * 1000
+        if end is not None and start is not None
+        else None,
+        "error": error.msg[:1024] if error else None,
+    }
+
+
 def _metadata(flow):
     record = {
         "id": flow.id,
@@ -48,6 +83,7 @@ def _metadata(flow):
         "status_code": None,
         "request_size": None,
         "response_size": None,
+        **display_fields(flow),
     }
     record["type"], record["type_oversized"] = _value(flow.type)
     record["method_oversized"] = record["host_oversized"] = False

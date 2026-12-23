@@ -9,6 +9,9 @@ export interface HistoricalSummary {
     host: string | null;
     path: string | null;
     status_code: number | null;
+    tls?: boolean | null;
+    duration_ms?: number | null;
+    error?: string | null;
     request_size: number | null;
     response_size: number | null;
     payload_version: number | null;

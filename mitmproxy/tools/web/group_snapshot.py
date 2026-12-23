@@ -33,7 +33,7 @@ _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12
 SUMMARY_FIELDS = frozenset(
     "type method host port scheme path status status_code timestamp_start timestamp_end "
     "request_size response_size error marked intercepted highlight highlighted "
-    "timestamp_created sequence payload_version live".split()
+    "timestamp_created sequence payload_version live tls duration_ms".split()
 )
 
 

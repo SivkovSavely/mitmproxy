@@ -1303,6 +1303,9 @@ class TestHistory(tornado.testing.AsyncHTTPTestCase):
             "host": "example.test",
             "path": "/c",
             "status_code": 418,
+            "tls": True,
+            "duration_ms": 100000,
+            "error": None,
             "request_size": 7,
             "response_size": None,
             "payload_version": None,
@@ -1318,6 +1321,24 @@ class TestHistory(tornado.testing.AsyncHTTPTestCase):
         assert result["historical_highlight_unsupported"] is False
         state = self.fetch("/state", headers={"Cookie": self.cookie})
         assert json.loads(state.body)["sqlite_history"] is True
+
+    def test_disconnect_after_successful_headers(self):
+        item = make_flow("disconnect", 2900)
+        item.response.timestamp_end = None
+        item.error = flow.Error("Client disconnected", 2900.125)
+        self.master.view.add([item])
+        grouped = self.page(group_by="status")
+        members = self.page(
+            group_by="status",
+            snapshot=grouped["snapshot"],
+            group_key=grouped["groups"][0]["key"],
+        )
+        for page in (self.page(), members):
+            row = next(r for r in page["rows"] if r["id"] == item.id)
+            assert row["status_code"] == 200
+            assert row["error"] == "Client disconnected"
+            assert row["duration_ms"] == 125
+            assert row["tls"] is True
 
     def test_revision_snapshot_contract_and_frozen_bounds(self):
         first = self.page(group_by="status", offset=0, limit=1)
