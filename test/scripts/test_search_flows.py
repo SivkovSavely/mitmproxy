@@ -2,8 +2,22 @@ import json
 
 import pytest
 
+from mitmproxy import flowfilter
 from mitmproxy.io import sqlite
 from mitmproxy.test import tflow
+
+
+def test_filter_help(capsys):
+    from scripts import search_flows
+
+    with pytest.raises(SystemExit) as result:
+        search_flows.main(["--help"])
+    assert result.value.code == 0
+    output = capsys.readouterr().out
+    for syntax, description in flowfilter.help:
+        assert any(
+            syntax in line and description in line for line in output.splitlines()
+        )
 
 
 @pytest.fixture

@@ -204,7 +204,25 @@ def scan(reader, args, flt):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    reference = "\n".join(
+        f"  {syntax:<20} {description}" for syntax, description in flowfilter.help
+    )
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=f"""Filter syntax:
+  Pass the expression as one shell argument. Omit it to match all flows.
+  Quote regexes containing spaces. Append c to a regex filter for a
+  case-sensitive match (e.g. ~bsc). A bare regex matches the URL.
+
+Examples:
+  '~m POST & (~c 429 | ~c 503)'
+  '~bs "rate limit" & !~d localhost'
+  '~dt >= 2026-05-20'
+
+Filters and operators:
+{reference}""",
+    )
     parser.add_argument("database")
     parser.add_argument("filter", nargs="?", default="~all")
     parser.add_argument(
