@@ -7,6 +7,10 @@ import sqlite3
 import sys
 import time
 from datetime import datetime
+from pathlib import Path
+
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from mitmproxy import flow
 from mitmproxy import flowfilter
