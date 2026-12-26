@@ -23,6 +23,8 @@ from mitmproxy import io
 from mitmproxy import tcp
 from mitmproxy import udp
 from mitmproxy.io import sqlite
+from mitmproxy.io import sqlite_blocks
+from mitmproxy.io import sqlite_compactor
 from mitmproxy.log import ALERT
 
 
@@ -50,6 +52,7 @@ class Save:
         self.active_flows: set[flow.Flow] = set()
         self.current_path: str | None = None
         self.sqlite: sqlite.SQLiteFlowWriter | None = None
+        self._compactor: sqlite_compactor.Compactor | None = None
         self.sqlite_active_flows: set[flow.Flow] = set()
         self._sqlite_waiting_for_request: set[flow.Flow] = set()
         self._sqlite_deferred_check: asyncio.TimerHandle | None = None
@@ -87,6 +90,19 @@ class Save:
             "storage errors and queue overload are reported without stopping "
             "traffic; affected flows are not confirmed persisted.",
         )
+        loader.add_option(
+            "save_sqlite_block_mib",
+            int,
+            64,
+            "Target block size in MiB for background compaction of flows older "
+            "than one hour in block-enabled SQLite databases (32, 64 or 128).",
+        )
+        loader.add_option(
+            "save_sqlite_block_keys",
+            Sequence[str],
+            list(sqlite_blocks.DEFAULT_KEYS),
+            "Ordered grouping keys for SQLite block compaction (header:name, host, url, date).",
+        )
 
     def configure(self, updated):
         if "save_stream_filter" in updated:
@@ -107,7 +123,11 @@ class Save:
                 self.stream.flt = self.filt
             else:
                 self._finish_stream()
-        if "save_sqlite_file" in updated:
+        if {
+            "save_sqlite_file",
+            "save_sqlite_block_mib",
+            "save_sqlite_block_keys",
+        }.intersection(updated):
             self._configure_sqlite()
 
     async def running(self) -> None:
@@ -123,10 +143,19 @@ class Save:
                 return
 
     def _configure_sqlite(self) -> None:
+        size = ctx.options.save_sqlite_block_mib
+        if size not in (32, 64, 128):
+            raise exceptions.OptionsError("save_sqlite_block_mib must be 32, 64 or 128")
+        try:
+            keys = sqlite_blocks.validate_keys(ctx.options.save_sqlite_block_keys)
+        except ValueError as e:
+            raise exceptions.OptionsError(str(e)) from e
         path = ctx.options.save_sqlite_file
         if path:
             path = os.path.abspath(os.path.expanduser(path))
         if path == self._sqlite_path:
+            if self._compactor:
+                self._compactor.settings = size, keys
             return
         self._finish_sqlite()
         if path:
@@ -138,6 +167,8 @@ class Save:
             self.sqlite.ready.add_done_callback(
                 partial(self._sqlite_result, path, "initialization")
             )
+            self._compactor = sqlite_compactor.Compactor(Path(path), (size, keys))
+            self.sqlite.ready.add_done_callback(self._compactor.start)
 
     def _sqlite_error(self, path: str, operation: str, error: BaseException) -> None:
         message = f"SQLite recording failed ({operation}) at {path}: {error}"
@@ -177,7 +208,23 @@ class Save:
                 self._save_sqlite(f)
             self.sqlite_active_flows.clear()
             self._sqlite_waiting_for_request.clear()
-            self._sqlite_closed = self.sqlite.close()
+            assert self._compactor
+            self._compactor.close()
+            writer_closed = self.sqlite.close()
+            drained: Future[None] = Future()
+            drained.set_running_or_notify_cancel()
+
+            def finish(writer: Future[None]) -> None:
+                if error := writer.exception():
+                    drained.set_exception(error)
+                else:
+                    drained.set_result(None)
+
+            self._compactor.closed.add_done_callback(
+                lambda _: writer_closed.add_done_callback(finish)
+            )
+            self._compactor = None
+            self._sqlite_closed = drained
             self._sqlite_closed.add_done_callback(
                 partial(self._sqlite_result, self._sqlite_path, "closing")
             )

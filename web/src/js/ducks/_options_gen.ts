@@ -54,6 +54,8 @@ export interface OptionsState {
     redacted_headers_replacement: string;
     request_client_cert: boolean;
     rfile: string | undefined;
+    save_sqlite_block_keys: string[];
+    save_sqlite_block_mib: number;
     save_sqlite_file: string | undefined;
     save_stream_file: string | undefined;
     save_stream_filter: string | undefined;
@@ -167,6 +169,8 @@ export const defaultState: OptionsState = {
     redacted_headers_replacement: "[redacted]",
     request_client_cert: false,
     rfile: undefined,
+    save_sqlite_block_keys: ["header:session-id", "header:x-session-affinity", "host"],
+    save_sqlite_block_mib: 64,
     save_sqlite_file: undefined,
     save_stream_file: undefined,
     save_stream_filter: undefined,

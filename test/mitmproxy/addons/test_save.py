@@ -207,6 +207,85 @@ def test_disk_full(tmp_path, monkeypatch, capsys):
             sa.stream.fo.close()
 
 
+async def test_sqlite_block_options(tmp_path):
+    sa = save.Save()
+    with taddons.context(sa) as tctx:
+        assert tctx.options.save_sqlite_block_mib == 64
+        assert not tctx.options._options["save_sqlite_block_mib"].choices
+        assert list(tctx.options.save_sqlite_block_keys) == [
+            "header:session-id",
+            "header:x-session-affinity",
+            "host",
+        ]
+        with pytest.raises(exceptions.OptionsError):
+            tctx.configure(sa, save_sqlite_block_mib=48)
+        with pytest.raises(exceptions.OptionsError):
+            tctx.configure(sa, save_sqlite_block_keys=["invalid"])
+        tctx.configure(
+            sa, save_sqlite_file=str(tmp_path / "flows.db"), save_sqlite_block_mib=32
+        )
+        await sa.running()
+        writer = sa.sqlite
+        worker = sa._compactor
+        try:
+            assert worker.settings[0] == 32
+            tctx.configure(
+                sa,
+                save_sqlite_block_keys=["header:x-id", "host"],
+                save_sqlite_block_mib=128,
+            )
+            assert sa.sqlite is writer
+            assert worker.settings == (128, ("header:x-id", "host"))
+        finally:
+            await sa.done()
+        assert worker.closed.done()
+
+
+async def test_sqlite_drain_cannot_be_cancelled(tmp_path, monkeypatch):
+    sa = save.Save()
+    with taddons.context(sa) as tctx:
+        tctx.configure(sa, save_sqlite_file=str(tmp_path / "flows.db"))
+        await sa.running()
+        worker = sa._compactor
+        close = worker.close
+        monkeypatch.setattr(worker, "close", lambda: None)
+        try:
+            waiter = sa.close_sqlite()
+            waiter.cancel()
+            await asyncio.sleep(0)
+            assert not sa._sqlite_closed.cancelled()
+        finally:
+            close()
+        await sa.close_sqlite()
+        assert worker.closed.done()
+
+
+async def test_sqlite_close_failure(tmp_path, monkeypatch):
+    close = sqlite.SQLiteFlowStore.close
+
+    def fail(store):
+        close(store)
+        raise sqlite.StorageError("close failed")
+
+    monkeypatch.setattr(sqlite.SQLiteFlowStore, "close", fail)
+    sa = save.Save()
+    with taddons.context(sa) as tctx:
+        tctx.configure(sa, save_sqlite_file=str(tmp_path / "flows.db"))
+        await sa.running()
+        with pytest.raises(sqlite.StorageError, match="close failed"):
+            await sa.done()
+
+
+def test_sqlite_reporting_race(monkeypatch, capsys):
+    sa = save.Save()
+    loop = asyncio.new_event_loop()
+    loop.close()
+    sa._event_loop = loop
+    monkeypatch.setattr(loop, "is_running", lambda: True)
+    sa._sqlite_error("flows.db", "closing", RuntimeError("late failure"))
+    assert "late failure" in capsys.readouterr().err
+
+
 def test_sqlite_disabled(tmp_path, monkeypatch):
     def unexpected_writer(*args, **kwargs):
         pytest.fail("SQLite must not be activated by save_stream_file")
