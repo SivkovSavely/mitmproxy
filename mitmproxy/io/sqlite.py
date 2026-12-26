@@ -14,6 +14,7 @@ import hashlib
 import os
 import sqlite3
 import stat
+import struct
 import sys
 import threading
 import uuid
@@ -38,6 +39,8 @@ from mitmproxy import tcp
 from mitmproxy import udp
 from mitmproxy.coretypes import serializable
 from mitmproxy.io import compat
+from mitmproxy.io import sqlite_blocks
+from mitmproxy.io import sqlite_fragments
 from mitmproxy.io import tnetstring
 
 
@@ -90,6 +93,15 @@ _CHUNKS = """CREATE TABLE flow_payload_chunks (
     PRIMARY KEY(sequence, ordinal)
 )"""
 _MAX_CHUNK = 8 * 1024 * 1024
+_MAX_FRAGMENT_MATERIALIZE = 64 << 20
+_MAX_BACKGROUND_MEMBER = 16 << 20
+_BLOCKS = """CREATE TABLE flow_payload_blocks (
+    block_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    raw_length INTEGER NOT NULL, payload BLOB NOT NULL)"""
+_BLOCK_REF = struct.Struct(">QQ32s")
+_MAX_BLOCK = max(sqlite_blocks.BLOCK_SIZES) * 1024**2
+_block_lock = threading.Lock()
+_cached_block: tuple[bytes, bytes] | None = None
 _REVISION = """CREATE TABLE flow_revision (
     singleton INTEGER PRIMARY KEY CHECK(singleton=1),
     database_id TEXT NOT NULL CHECK(length(database_id)=32 AND database_id NOT GLOB '*[^0-9a-f]*'),
@@ -271,6 +283,22 @@ def _validate(db: sqlite3.Connection, *, allow_empty: bool = False) -> None:
     if app != _APP_ID or version != 1 or not schema or schema[0] != _SCHEMA:
         raise StorageError("Incompatible or invalid flow database schema")
     _validate_chunks(db)
+    try:
+        sqlite_fragments.validate(db)
+    except ValueError as e:
+        raise StorageError("Incompatible flow fragment schema") from e
+    blocks = db.execute(
+        "SELECT type,sql FROM sqlite_master WHERE name='flow_payload_blocks' COLLATE NOCASE"
+    ).fetchone()
+    if blocks:
+
+        def tokens(sql: str) -> list[str]:
+            for char in "(),":
+                sql = sql.replace(char, f" {char} ")
+            return sql.lower().split()
+
+        if blocks[0] != "table" or tokens(blocks[1]) != tokens(_BLOCKS):
+            raise StorageError("Incompatible or invalid flow database schema")
     _read_revision(db)
 
 
@@ -352,8 +380,65 @@ def _secure_path(path: Path, create: bool) -> None:
         raise StorageError(f"Cannot open database {path}: {e}") from e
 
 
-def _decompress(row: tuple) -> bytes:
+def read_block_flow(db: sqlite3.Connection, payload: bytes, raw_length: int) -> bytes:
+    """Read and authenticate one native flow before returning any of its bytes."""
+    global _cached_block
+    if not isinstance(payload, bytes) or len(payload) != _BLOCK_REF.size:
+        raise StorageError("Invalid block reference")
+    block_id, offset, digest = _BLOCK_REF.unpack(payload)
+    if not 0 < block_id < 2**63 or type(raw_length) is not int or raw_length <= 0:
+        raise StorageError("Invalid block reference")
+    try:
+        # Serialize blob fetches too: a single compressed frame can approach 1 GB.
+        with _block_lock:
+            row = db.execute(
+                """SELECT raw_length,payload FROM flow_payload_blocks
+                   WHERE block_id=? AND raw_length BETWEEN 1 AND ?
+                   AND typeof(payload)='blob' AND length(payload) BETWEEN 1 AND ?""",
+                (block_id, _MAX_BLOCK, sqlite_blocks._MAX_BLOB),
+            ).fetchone()
+            end = offset + raw_length
+            if not row or type(row[0]) is not int or end > row[0]:
+                raise StorageError("Missing or invalid flow block")
+            length, compressed = row
+            # Block IDs can be reused across files and snapshots.
+            key = hashlib.sha256(compressed).digest()
+            if _cached_block is None or _cached_block[0] != key:
+                _cached_block = None
+                _cached_block = key, _decode_frame(compressed, length, block=True)
+            if len(_cached_block[1]) != length:
+                raise StorageError("Invalid block length")
+            raw = _cached_block[1][offset:end]
+            del row, compressed
+        if hashlib.sha256(raw).digest() != digest:
+            raise StorageError("Block flow digest mismatch")
+        return raw
+    except (sqlite3.Error, ValueError, zstd.ZstdError) as e:
+        raise StorageError("Cannot decode flow block") from e
+
+
+def _fragment_matches(db: sqlite3.Connection, row: tuple, raw: bytes) -> bool:
+    version, codec, dictionary_id, length, recipe = row
+    if version != 4 or codec != "zstd-cdc" or dictionary_id is not None:
+        raise ValueError("unsupported fragment format")
+    expected = memoryview(raw)
+    offset = 0
+    matches = True
+    # Exhaust the reader even on mismatch to verify the length and SHA-256.
+    for chunk in sqlite_fragments.Reader(db).iter_raw(recipe, length):
+        end = offset + len(chunk)
+        if expected[offset:end] != chunk:
+            matches = False
+        offset = end
+    return matches and offset == len(raw)
+
+
+def _decompress(db: sqlite3.Connection, row: tuple) -> bytes:
     version, codec, dictionary_id, length, payload = row
+    if version == 4 and codec == "zstd-cdc" and dictionary_id is None:
+        return b"".join(sqlite_fragments.Reader(db).iter_raw(payload, length))
+    if version == 3 and codec == "zstd-block" and dictionary_id is None:
+        return read_block_flow(db, payload, length)
     if (
         version != 1
         or codec != "zstd"
@@ -362,7 +447,13 @@ def _decompress(row: tuple) -> bytes:
         or length < 0
     ):
         raise ValueError("unsupported payload format")
-    decompressor = zstd.ZstdDecompressor()
+    return _decode_frame(payload, length)
+
+
+def _decode_frame(payload: bytes, length: int, *, block: bool = False) -> bytes:
+    decompressor = zstd.ZstdDecompressor(
+        options=sqlite_blocks.BLOCK_DECODE_OPTIONS if block else None
+    )
     raw = decompressor.decompress(payload, length + 1)
     if len(raw) != length or not decompressor.eof or decompressor.unused_data:
         raise ValueError("invalid compressed payload length or frame")
@@ -648,11 +739,37 @@ class SQLiteFlowStore:
                 (flow_id,),
             ).fetchone()
             if existing:
-                sequence, *payload_fields = existing
+                sequence, payload_fields = existing[0], existing[1:]
                 if payload_fields[0] == 2:
                     raise StorageError(f"conflicting state for flow {flow_id}")
-                if _decompress(tuple(payload_fields)) != raw:
+                if payload_fields[0] == 4:
+                    matches = _fragment_matches(self.db, payload_fields, raw)
+                else:
+                    matches = _decompress(self.db, payload_fields) == raw
+                if not matches:
                     raise StorageError(f"conflicting state for flow {flow_id}")
+            elif (
+                len(raw) > _MAX_BACKGROUND_MEMBER
+                and self.db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='flow_fragment_packs'"
+                ).fetchone()
+            ):
+                sqlite_fragments.validate(self.db)
+                writer = sqlite_fragments.Writer(self.db)
+                recipe = writer.add([raw])
+                writer.finish()
+                cursor = self.db.execute(
+                    "INSERT INTO flows (flow_id,timestamp,flow_type,method,host,path,status_code,request_size,response_size,payload_version,codec,dictionary_id,raw_length,payload) VALUES (?,?,?,?,?,?,?,?,?,4,'zstd-cdc',NULL,?,?)",
+                    (*_metadata(f), len(raw), recipe),
+                )
+                sequence = cursor.lastrowid
+                assert sequence is not None
+                stored = self.db.execute(
+                    "SELECT payload_version,codec,dictionary_id,raw_length,payload FROM flows WHERE sequence=? AND flow_id=?",
+                    (sequence, flow_id),
+                ).fetchone()
+                if not stored or not _fragment_matches(self.db, stored, raw):
+                    raise StorageError("Fragment verification failed")
             else:
                 sequence = self._write_payload(f, raw)
             self.db.execute("COMMIT")
@@ -681,6 +798,30 @@ class SQLiteFlowStore:
 
     def __exit__(self, *args):
         self.close()
+
+
+def _stream_frame(db, table, rowid, length, chunk_size=65536):
+    decoded = 0
+    decoder = zstd.ZstdDecompressor()
+    with db.blobopen(table, "payload", rowid, readonly=True) as blob:
+        while True:
+            data = blob.read(min(chunk_size, 65536)) if decoder.needs_input else b""
+            if not data and decoder.needs_input:
+                break
+            output = decoder.decompress(
+                data, min(chunk_size, 65536, length - decoded + 1)
+            )
+            decoded += len(output)
+            if decoded > length:
+                raise ValueError("invalid decompressed length")
+            if output:
+                yield output
+            if decoder.eof:
+                if decoder.unused_data or blob.tell() != len(blob):
+                    raise ValueError("trailing compressed data")
+                break
+    if not decoder.eof or decoded != length:
+        raise ValueError("truncated or invalid compressed payload")
 
 
 class SQLiteFlowReader:
@@ -752,12 +893,18 @@ class SQLiteFlowReader:
             raise StorageError(f"Cannot read flow change journal: {e}") from e
 
     def get_flow(self, flow_id: str) -> flow.Flow | None:
+        own_transaction = not self.db.in_transaction
         try:
+            if own_transaction:
+                self.db.execute("BEGIN")
             version = self.db.execute(
-                "SELECT payload_version FROM flows WHERE flow_id=?", (flow_id,)
+                "SELECT payload_version,raw_length FROM flows WHERE flow_id=?",
+                (flow_id,),
             ).fetchone()
             if version is not None and version[0] == 2:
                 raise StorageError("Chunked flow requires iter_raw")
+            if version is not None and version[1] > _MAX_FRAGMENT_MATERIALIZE:
+                raise StorageError("Large flow requires iter_raw")
             row = self.db.execute(
                 "SELECT payload_version,codec,dictionary_id,raw_length,payload FROM flows WHERE flow_id=? AND payload_version != 2",
                 (flow_id,),
@@ -766,7 +913,7 @@ class SQLiteFlowReader:
                 if version is not None:
                     raise StorageError("Flow changed; use iter_raw for chunked flows")
                 return None
-            raw = _decompress(row)
+            raw = _decompress(self.db, row)
             state, rest = tnetstring.pop(memoryview(raw))
             if rest or not isinstance(state, dict):
                 raise ValueError("invalid native flow state")
@@ -783,6 +930,9 @@ class SQLiteFlowReader:
             raise
         except Exception as e:
             raise StorageError(f"Cannot read flow {flow_id}: {type(e).__name__}") from e
+        finally:
+            if own_transaction and self.db.in_transaction:
+                self.db.rollback()
 
     def iter_raw(self, flow_id: str, *, chunk_size: int = 64 * 1024) -> Iterator[bytes]:
         if chunk_size <= 0:
@@ -800,6 +950,27 @@ class SQLiteFlowReader:
             sequence, version, codec, dictionary, total, payload_size = row
             if dictionary is not None or not isinstance(total, int) or total < 0:
                 raise ValueError("invalid payload metadata")
+            if version == 4 and codec == "zstd-cdc":
+                recipe = self.db.execute(
+                    "SELECT payload FROM flows WHERE sequence=?", (sequence,)
+                ).fetchone()[0]
+                yield from sqlite_fragments.Reader(self.db).iter_raw(
+                    recipe, total, min(chunk_size, 65536)
+                )
+                return
+            if (
+                version == 3
+                and codec == "zstd-block"
+                and payload_size == _BLOCK_REF.size
+            ):
+                ref = self.db.execute(
+                    "SELECT payload FROM flows WHERE sequence=?", (sequence,)
+                ).fetchone()[0]
+                raw = read_block_flow(self.db, ref, total)
+                output_size = min(chunk_size, 65536)
+                for start in range(0, total, output_size):
+                    yield raw[start : start + output_size]
+                return
             if version == 1 and codec == "zstd":
                 rows: Iterable[tuple[int, int, int]] = [(sequence, 0, total)]
                 table = "flows"
@@ -828,33 +999,10 @@ class SQLiteFlowReader:
                 ):
                     raise ValueError("invalid chunk metadata")
                 ordinal += 1
-                decoded = 0
-                decoder = zstd.ZstdDecompressor()
-                with self.db.blobopen(table, "payload", rowid, readonly=True) as blob:
-                    while True:
-                        data = (
-                            blob.read(min(chunk_size, 65536))
-                            if decoder.needs_input
-                            else b""
-                        )
-                        if not data and decoder.needs_input:
-                            break
-                        output = decoder.decompress(
-                            data, min(chunk_size, 65536, length - decoded + 1)
-                        )
-                        decoded += len(output)
-                        if decoded > length:
-                            raise ValueError("invalid decompressed length")
-                        if output:
-                            hasher.update(output)
-                            count += len(output)
-                            yield output
-                        if decoder.eof:
-                            if decoder.unused_data or blob.tell() != len(blob):
-                                raise ValueError("trailing compressed data")
-                            break
-                if not decoder.eof or decoded != length:
-                    raise ValueError("truncated or invalid compressed payload")
+                for output in _stream_frame(self.db, table, rowid, length, chunk_size):
+                    hasher.update(output)
+                    count += len(output)
+                    yield output
             if count != total or (
                 version == 2 and (ordinal == 0 or hasher.digest() != expected_digest)
             ):

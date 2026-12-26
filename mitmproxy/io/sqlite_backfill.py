@@ -13,6 +13,7 @@ from typing import BinaryIO
 from typing import Literal
 
 from mitmproxy import flow
+from mitmproxy.io import sqlite_fragments
 from mitmproxy.io import tnetstring
 from mitmproxy.io.sqlite import SQLiteFlowStore
 from mitmproxy.io.sqlite import StorageError
@@ -298,7 +299,12 @@ class SQLiteBackfillStore(SQLiteFlowStore):
             same = digest == row[6] or (
                 native_digest is not None and native_digest == row[7]
             )
-            if resume_legacy and order == row[1:6] and row[7] is None and row[8] == 1:
+            if (
+                resume_legacy
+                and order == row[1:6]
+                and row[7] is None
+                and row[8] in (1, 3, 4)
+            ):
                 same = True
             if order == row[1:6] and not same:
                 raise StorageError("Conflicting state at same source position")
@@ -311,9 +317,57 @@ class SQLiteBackfillStore(SQLiteFlowStore):
                 return ImportResult("existing" if same else "retained", not same)
             status = "existing" if same else "updated"
         if status != "existing":
+            budget = max(
+                raw_length, self._stored_size(row[0]) if row and check_space else 0
+            )
+            block_ref = None
+            if row and row[8] == 3:
+                block_ref = self.db.execute(
+                    "SELECT substr(payload,1,8) FROM flows WHERE sequence=?", (row[0],)
+                ).fetchone()[0]
+                if isinstance(block_ref, bytes) and len(block_ref) == 8:
+                    index = "CREATE INDEX flows_block_ref ON flows(substr(payload,1,8)) WHERE payload_version=3"
+                    existing = self.db.execute(
+                        "SELECT sql FROM sqlite_master WHERE name='flows_block_ref'"
+                    ).fetchone()
+                    if check_space:
+                        # Allow for freeing the whole frame and building the partial index.
+                        budget += self.db.execute(
+                            "SELECT coalesce(sum(length(payload)),0) FROM flow_payload_blocks WHERE block_id=?",
+                            (str(int.from_bytes(block_ref, "big")),),
+                        ).fetchone()[0]
+                        if existing is None:
+                            budget += self.db.execute(
+                                "SELECT 4096 + 48 * count(*) FROM flows WHERE payload_version=3"
+                            ).fetchone()[0]
+                    if existing is None:
+                        if check_space:
+                            check_space(budget)
+                            check_space = None
+                        self.db.execute(index)
+                    elif existing[0] != index:
+                        raise StorageError("Incompatible flow block reference index")
+                else:
+                    block_ref = None
+            recipe = None
+            if row and row[8] == 4:
+                recipe = self.db.execute(
+                    "SELECT payload FROM flows WHERE sequence=?", (row[0],)
+                ).fetchone()[0]
+                if check_space:
+                    budget += self._fragment_pack_size(recipe)
             if check_space:
-                check_space(max(raw_length, self._stored_size(row[0]) if row else 0))
+                check_space(budget)
+            if recipe is not None:
+                sqlite_fragments.release(self.db, recipe)
             write(row[0] if row else None)
+            if block_ref is not None:
+                block_id = int.from_bytes(block_ref, "big")
+                if 0 < block_id < 2**63:
+                    self.db.execute(
+                        "DELETE FROM flow_payload_blocks WHERE block_id=? AND NOT EXISTS (SELECT 1 FROM flows WHERE payload_version=3 AND substr(payload,1,8)=?)",
+                        (block_id, block_ref),
+                    )
         self.db.execute(
             "INSERT INTO backfill_provenance VALUES (?,?,?,?,?,?,?) ON CONFLICT(flow_id) DO UPDATE SET timestamp=excluded.timestamp,suffix=excluded.suffix,path=excluded.path,revision=excluded.revision,ordinal=excluded.ordinal,digest=excluded.digest",
             (flow_id, *order, digest),
@@ -328,6 +382,20 @@ class SQLiteBackfillStore(SQLiteFlowStore):
                 (flow_id, native_digest),
             )
         return ImportResult(status, status == "updated")
+
+    def _fragment_pack_size(self, recipe: bytes) -> int:
+        # release touches each distinct pack once, even when other flows share it.
+        raw = sqlite_fragments._decode(recipe, sqlite_fragments._MAX_RECIPE)
+        total = 0
+        for pid in {pid for pid, _, _ in sqlite_fragments._spans(raw)}:
+            pack = self.db.execute(
+                "SELECT length(payload) FROM flow_fragment_packs WHERE pack_id=?",
+                (pid,),
+            ).fetchone()
+            if pack is None:
+                raise ValueError("Missing fragment pack")
+            total += pack[0]
+        return total
 
     def finish_source(self, source: Source, revision: int, flow_count: int) -> None:
         with self._transaction():

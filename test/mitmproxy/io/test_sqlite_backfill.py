@@ -2,6 +2,7 @@ import hashlib
 import io
 import os
 import sqlite3
+import struct
 
 import pytest
 
@@ -17,6 +18,171 @@ def source(tmp_path, name="archive", suffix=0):
     path = tmp_path / name
     path.write_bytes(b"archive")
     return Source.from_stat(path, "2026-01-01_00", suffix, path.stat())
+
+
+def test_fragment_replacement_and_revision_are_atomic(tmp_path):
+    from mitmproxy.io import sqlite_fragments
+
+    src = source(tmp_path)
+    f = tflow.tflow()
+    with SQLiteBackfillStore(tmp_path / "db") as store:
+        rev = store.start_source(src)
+        store.write_flow(f, src, rev, 0)
+        raw = tnetstring.dumps(f.get_state())
+        store.db.execute(sqlite_fragments.SCHEMA)
+        store.db.execute("BEGIN")
+        writer = sqlite_fragments.Writer(store.db)
+        recipe = writer.add([raw])
+        writer.finish()
+        store.db.execute(
+            "UPDATE flows SET payload_version=4,codec='zstd-cdc',payload=?", (recipe,)
+        )
+        store.db.commit()
+        with sqlite.SQLiteFlowReader(store.path) as reader:
+            assert store.write_flow(f, src, rev, 1).status == "existing"
+            assert reader.revision()[1] == 2
+            f.comment = "new"
+            store.db.execute(
+                "CREATE TRIGGER reject_update BEFORE INSERT ON backfill_provenance BEGIN SELECT RAISE(ABORT, 'disk full'); END"
+            )
+            with pytest.raises(sqlite.StorageError, match="disk full"):
+                store.write_flow(f, src, rev, 2)
+            assert reader.revision()[1] == 2
+            assert b"".join(reader.iter_raw(f.id)) == raw
+            store.db.execute("DROP TRIGGER reject_update")
+            assert store.write_flow(f, src, rev, 2).status == "updated"
+            assert reader.revision()[1] == 3
+            assert reader.get_flow(f.id).get_state() == f.get_state()
+            assert not store.db.execute("SELECT 1 FROM flow_fragment_packs").fetchall()
+
+
+def test_fragment_preflight_counts_shared_pack_before_streaming(tmp_path):
+    from mitmproxy.io import sqlite_fragments
+
+    src = source(tmp_path)
+    f, other = tflow.tflow(), tflow.tflow()
+    f.request.content = os.urandom(128 * 1024)
+    with SQLiteBackfillStore(tmp_path / "db") as store:
+        rev = store.start_source(src)
+        store.db.execute(sqlite_fragments.SCHEMA)
+        writer = sqlite_fragments.Writer(store.db)
+        for flow in (f, other):
+            store.write_flow(flow, src, rev, 0)
+            recipe = writer.add([tnetstring.dumps(flow.get_state())])
+            store.db.execute(
+                "UPDATE flows SET payload_version=4,codec='zstd-cdc',payload=? WHERE flow_id=?",
+                (recipe, flow.id),
+            )
+        writer.finish()
+        packs = "SELECT length(payload), refs FROM flow_fragment_packs"
+        [(size, refs)] = store.db.execute(packs).fetchall()
+        assert refs == 2
+        f.request.content = b"new"
+        raw = tnetstring.dumps(f.get_state())
+        stream = io.BytesIO(raw)
+        budgets = []
+
+        def reject(budget):
+            assert store.db.execute(packs).fetchall() == [(size, 2)]
+            budgets.append(budget)
+            raise RuntimeError("no space")
+
+        with pytest.raises(sqlite.StorageError, match="RuntimeError"):
+            store.write_raw(
+                sqlite._metadata(f),
+                stream,
+                len(raw),
+                hashlib.sha256(raw).digest(),
+                src,
+                rev,
+                1,
+                check_space=reject,
+            )
+        assert stream.tell() == 0
+        assert budgets == [len(raw) + size]
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+def test_replacing_block_reclaims_only_last_reference_and_rolls_back(tmp_path, chunked):
+    src = source(tmp_path)
+    flows = [tflow.tflow(), tflow.tflow()]
+    with SQLiteBackfillStore(tmp_path / "db") as store:
+        rev = store.start_source(src)
+        for f in flows:
+            store.write_flow(f, src, rev, 0)
+        raws = [tnetstring.dumps(f.get_state()) for f in flows]
+        block = b"".join(raws)
+        store.db.execute(sqlite._BLOCKS)
+        store.db.execute(
+            "INSERT INTO flow_payload_blocks VALUES (1,?,?)",
+            (len(block), sqlite.zstd.compress(block)),
+        )
+        offset = 0
+        for f, raw in zip(flows, raws):
+            ref = struct.pack(">QQ32s", 1, offset, hashlib.sha256(raw).digest())
+            store.db.execute(
+                "UPDATE flows SET payload_version=3,codec='zstd-block',payload=? WHERE flow_id=?",
+                (ref, f.id),
+            )
+            offset += len(raw)
+
+        budgets = []
+
+        def replace(f):
+            f.comment = "new"
+            if not chunked:
+                return store.write_flow(f, src, rev, 1, check_space=budgets.append)
+            raw = tnetstring.dumps(f.get_state())
+            return store.write_raw(
+                sqlite._metadata(f),
+                io.BytesIO(raw),
+                len(raw),
+                hashlib.sha256(raw).digest(),
+                src,
+                rev,
+                1,
+                check_space=budgets.append,
+            )
+
+        assert replace(flows[0]).status == "updated"
+        assert budgets[0] > len(tnetstring.dumps(flows[0].get_state())) + len(
+            sqlite.zstd.compress(block)
+        )
+        plan = store.db.execute(
+            "EXPLAIN QUERY PLAN SELECT 1 FROM flows WHERE payload_version=3 AND substr(payload,1,8)=?",
+            (b"\0" * 8,),
+        ).fetchall()
+        assert any("SEARCH" in row[3] and "flows_block_ref" in row[3] for row in plan)
+        assert (
+            store.db.execute("SELECT count(*) FROM flow_payload_blocks").fetchone()[0]
+            == 1
+        )
+        with sqlite.SQLiteFlowReader(store.path) as reader:
+            assert reader.get_flow(flows[1].id).get_state() == flows[1].get_state()
+        store.db.execute(
+            "CREATE TRIGGER reject_update BEFORE INSERT ON backfill_provenance BEGIN SELECT RAISE(ABORT, 'disk full'); END"
+        )
+        with pytest.raises(sqlite.StorageError):
+            replace(flows[1])
+        assert (
+            store.db.execute("SELECT count(*) FROM flow_payload_blocks").fetchone()[0]
+            == 1
+        )
+        assert (
+            store.db.execute(
+                "SELECT payload_version FROM flows WHERE flow_id=?", (flows[1].id,)
+            ).fetchone()[0]
+            == 3
+        )
+        store.db.execute("DROP TRIGGER reject_update")
+        assert replace(flows[1]).status == "updated"
+        assert budgets[-1] >= len(tnetstring.dumps(flows[1].get_state())) + len(
+            sqlite.zstd.compress(block)
+        )
+        assert (
+            store.db.execute("SELECT count(*) FROM flow_payload_blocks").fetchone()[0]
+            == 0
+        )
 
 
 def test_resume_update_and_complete(tmp_path):
@@ -300,7 +466,10 @@ def test_raw_identity_survives_switching_import_representation(tmp_path):
         )
 
 
-def test_resume_legacy_normalized_provenance_without_replacing_payload(tmp_path):
+@pytest.mark.parametrize("version", [1, 3, 4])
+def test_resume_legacy_normalized_provenance_without_replacing_payload(
+    tmp_path, version
+):
     src = source(tmp_path)
     f = tflow.tflow()
     raw = b"0" + tnetstring.dumps(f.get_state())
@@ -308,6 +477,11 @@ def test_resume_legacy_normalized_provenance_without_replacing_payload(tmp_path)
     with SQLiteBackfillStore(tmp_path / "db") as store:
         rev = store.start_source(src)
         store.write_flow(f, src, rev, 0)
+        if version in (3, 4):
+            store.db.execute(
+                "UPDATE flows SET payload_version=?,codec=?,payload=zeroblob(48)",
+                (version, "zstd-block" if version == 3 else "zstd-cdc"),
+            )
         before = store.db.execute("SELECT sequence,payload FROM flows").fetchone()
         assert (
             store.write_raw(

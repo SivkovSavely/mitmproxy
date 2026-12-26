@@ -3,6 +3,7 @@ import hashlib
 import io
 import os
 import sqlite3
+import struct
 import threading
 from concurrent.futures import Future
 from contextlib import closing
@@ -11,6 +12,272 @@ import pytest
 
 from mitmproxy.io import sqlite
 from mitmproxy.test import tflow
+
+
+def test_invalid_fragment_schema(history_store):
+    history_store.db.execute("CREATE TABLE flow_fragment_packs(pack_id INTEGER)")
+    with pytest.raises(sqlite.StorageError, match="schema"):
+        with sqlite.SQLiteFlowReader(history_store.path):
+            pass
+
+
+@pytest.fixture
+def fragment_store(tmp_path):
+    from mitmproxy.io import sqlite_fragments
+
+    with sqlite.SQLiteFlowStore(tmp_path / "fragments.db") as store:
+        f = tflow.tflow()
+        f.request.content = bytes(range(256)) * 1024
+        state = f.get_state()
+        store.write(state)
+        raw = sqlite.tnetstring.dumps(state)
+        store.db.execute(sqlite_fragments.SCHEMA)
+        store.db.execute("BEGIN")
+        writer = sqlite_fragments.Writer(store.db)
+        recipe = writer.add([raw[:100], raw[100:]])
+        writer.finish()
+        store.db.execute(
+            "UPDATE flows SET payload_version=4,codec='zstd-cdc',payload=?", (recipe,)
+        )
+        store.db.commit()
+        yield store, state, raw
+
+
+@pytest.mark.parametrize("inline", [False, True])
+def test_fragment_materialization_limit(fragment_store, monkeypatch, inline):
+    store, state, raw = fragment_store
+    if inline:
+        store.db.execute(
+            "UPDATE flows SET payload_version=1,codec='zstd',payload=?",
+            (sqlite.zstd.compress(raw),),
+        )
+    monkeypatch.setattr(sqlite, "_MAX_FRAGMENT_MATERIALIZE", len(raw) - 1)
+    with sqlite.SQLiteFlowReader(store.path) as reader:
+        with pytest.raises(sqlite.StorageError, match="iter_raw"):
+            reader.get_flow(state["id"])
+        assert b"".join(reader.iter_raw(state["id"])) == raw
+
+
+def test_fragment_duplicate_streams_and_verifies(fragment_store, monkeypatch):
+    store, state, raw = fragment_store
+    monkeypatch.setattr(sqlite, "_decompress", lambda *_: pytest.fail("materialized"))
+    assert store.write(state) == 1
+    # Even an early mismatch must not hide a failed final length check.
+    store.db.execute("UPDATE flows SET raw_length=raw_length+1")
+    with pytest.raises(sqlite.StorageError, match="ValueError"):
+        store.write(dict(state, comment="changed"))
+
+
+def test_fragment_large_recording(tmp_path):
+    with sqlite.SQLiteFlowStore(tmp_path / "large.db") as store:
+        f = tflow.tflow()
+        f.request.content = bytes(range(256)) * 65536
+        store.write(f.get_state())
+        store.db.execute(sqlite.sqlite_fragments.SCHEMA)
+        store.write(tflow.tflow().get_state())
+        f.id = "large"
+        state = f.get_state()
+        assert store.write(state) == 3
+        assert store.db.execute(
+            "SELECT payload_version,codec FROM flows ORDER BY sequence"
+        ).fetchall() == [(1, "zstd"), (1, "zstd"), (4, "zstd-cdc")]
+        with sqlite.SQLiteFlowReader(store.path) as reader:
+            assert b"".join(reader.iter_raw(f.id)) == sqlite.tnetstring.dumps(state)
+
+
+def test_fragment_large_recording_verifies_before_commit(tmp_path, monkeypatch):
+    writer = sqlite.sqlite_fragments.Writer
+    add = writer.add
+
+    def wrong_bytes(self, chunks):
+        raw = b"".join(chunks)
+        return add(self, [raw[:-1], b"!"])
+
+    monkeypatch.setattr(writer, "add", wrong_bytes)
+    with sqlite.SQLiteFlowStore(tmp_path / "large.db") as store:
+        store.db.execute(sqlite.sqlite_fragments.SCHEMA)
+        f = tflow.tflow()
+        f.request.content = b"x" * (16 << 20)
+        with pytest.raises(sqlite.StorageError, match="Fragment verification failed"):
+            store.write(f.get_state())
+        assert not store.db.in_transaction
+        assert not store.db.execute("SELECT 1 FROM flows").fetchone()
+        assert not store.db.execute("SELECT 1 FROM flow_fragment_packs").fetchone()
+
+
+def test_fragment_roundtrip(fragment_store):
+    store, state, raw = fragment_store
+    with sqlite.SQLiteFlowReader(store.path) as reader:
+        assert reader.changes(1, 2, 1)[0]["payload_version"] == 4
+        assert reader.get_flow(state["id"]).get_state() == state
+        chunks = list(reader.iter_raw(state["id"], chunk_size=997))
+        assert max(map(len, chunks)) <= 997
+        assert b"".join(chunks) == raw
+        assert store.write(state) == 1
+        with pytest.raises(sqlite.StorageError, match="conflicting state"):
+            store.write(dict(state, comment="changed"))
+        assert reader.revision()[1] == 2
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "UPDATE flows SET payload=x'ff'",
+        "UPDATE flows SET raw_length=raw_length+1",
+        "UPDATE flows SET dictionary_id=1",
+        "UPDATE flows SET codec='zstd'",
+        "DELETE FROM flow_fragment_packs",
+        "UPDATE flow_fragment_packs SET payload=x'ff'",
+    ],
+)
+def test_fragment_corruption_after_read(fragment_store, change):
+    store, state, raw = fragment_store
+    with sqlite.SQLiteFlowReader(store.path) as reader:
+        assert b"".join(reader.iter_raw(state["id"])) == raw
+        store.db.execute(change)
+        with pytest.raises(sqlite.StorageError):
+            reader.get_flow(state["id"])
+        with pytest.raises(sqlite.StorageError):
+            list(reader.iter_raw(state["id"]))
+        with pytest.raises(sqlite.StorageError):
+            store.write(state)
+        assert not reader.db.in_transaction
+
+
+@pytest.fixture
+def block_store(tmp_path):
+    with sqlite.SQLiteFlowStore(tmp_path / "blocks.db") as store:
+        state = tflow.tflow().get_state()
+        store.write(state)
+        raw = sqlite.tnetstring.dumps(state)
+        block = b"prefix" + raw + b"suffix"
+        store.db.execute("""CREATE TABLE flow_payload_blocks(
+            block_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            raw_length INTEGER NOT NULL, payload BLOB NOT NULL)""")
+        store.db.execute(
+            "INSERT INTO flow_payload_blocks VALUES (1,?,?)",
+            (len(block), sqlite.zstd.compress(block)),
+        )
+        ref = struct.pack(">QQ32s", 1, 6, hashlib.sha256(raw).digest())
+        store.db.execute(
+            "UPDATE flows SET payload_version=3,codec='zstd-block',payload=?", (ref,)
+        )
+        yield store, state, raw
+
+
+def test_block_roundtrip(block_store):
+    store, state, raw = block_store
+    with sqlite.SQLiteFlowReader(store.path) as reader:
+        assert reader.changes(1, 2, 1)[0]["payload_version"] == 3
+        assert reader.get_flow(state["id"]).get_state() == state
+        chunks = list(reader.iter_raw(state["id"], chunk_size=17))
+        assert max(map(len, chunks)) == 17
+        assert b"".join(chunks) == raw
+        assert store.write(state) == 1
+        assert reader.revision()[1] == 2
+        with pytest.raises(sqlite.StorageError, match="conflicting state"):
+            store.write(dict(state, comment="changed"))
+
+
+def test_block_iter_raw_respects_output_cap(block_store):
+    store, state, raw = block_store
+    raw = raw + b"x" * 65536
+    block = b"prefix" + raw + b"suffix"
+    store.db.execute(
+        "UPDATE flow_payload_blocks SET raw_length=?,payload=?",
+        (len(block), sqlite.zstd.compress(block)),
+    )
+    ref = struct.pack(">QQ32s", 1, 6, hashlib.sha256(raw).digest())
+    store.db.execute(
+        "UPDATE flows SET raw_length=?,payload=? WHERE flow_id=?",
+        (len(raw), ref, state["id"]),
+    )
+
+    with sqlite.SQLiteFlowReader(store.path) as reader:
+        chunks = list(reader.iter_raw(state["id"], chunk_size=1024 * 1024))
+
+    assert b"".join(chunks) == raw
+    assert max(map(len, chunks)) <= 65536
+
+
+def test_large_window_block(block_store):
+    store, state, raw = block_store
+    compressor = sqlite.zstd.ZstdCompressor(
+        options={sqlite.zstd.CompressionParameter.window_log: 30}
+    )
+    frame = compressor.compress(b"prefix" + raw + b"suffix") + compressor.flush()
+    store.db.execute("UPDATE flow_payload_blocks SET payload=?", (frame,))
+    with sqlite.SQLiteFlowReader(store.path) as reader:
+        assert reader.get_flow(state["id"]).get_state() == state
+
+
+def test_get_flow_keeps_snapshot_until_block_read(block_store, monkeypatch):
+    store, state, raw = block_store
+    original = sqlite.read_block_flow
+
+    def replace_before_block_read(db, ref, length):
+        store.db.execute("BEGIN IMMEDIATE")
+        store.db.execute(
+            "UPDATE flows SET payload_version=1,codec='zstd',payload=?",
+            (sqlite.zstd.compress(raw),),
+        )
+        store.db.execute("DELETE FROM flow_payload_blocks")
+        store.db.execute("COMMIT")
+        return original(db, ref, length)
+
+    monkeypatch.setattr(sqlite, "read_block_flow", replace_before_block_read)
+    with sqlite.SQLiteFlowReader(store.path) as reader:
+        assert reader.get_flow(state["id"]).get_state() == state
+        assert not reader.db.in_transaction
+
+
+def test_get_flow_preserves_caller_transaction(block_store):
+    store, state, _ = block_store
+    with sqlite.SQLiteFlowReader(store.path) as reader:
+        reader.db.execute("BEGIN")
+        assert reader.get_flow(state["id"]).get_state() == state
+        assert reader.db.in_transaction
+        reader.db.rollback()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "UPDATE flows SET codec='zstd'",
+        "UPDATE flows SET dictionary_id=1",
+        "UPDATE flows SET payload=zeroblob(47)",
+        "UPDATE flows SET payload=zeroblob(48)",
+        "UPDATE flows SET raw_length=raw_length+7",
+        "UPDATE flows SET raw_length=raw_length-1",
+        "DELETE FROM flow_payload_blocks",
+        "UPDATE flow_payload_blocks SET raw_length=1073741825",
+        "UPDATE flow_payload_blocks SET raw_length=raw_length+1",
+        "UPDATE flow_payload_blocks SET payload=x'ff'",
+    ],
+)
+def test_block_corruption_after_cache_hit(block_store, change):
+    store, state, raw = block_store
+    with sqlite.SQLiteFlowReader(store.path) as reader:
+        assert b"".join(reader.iter_raw(state["id"])) == raw
+        store.db.execute(change)
+        with pytest.raises(sqlite.StorageError):
+            reader.get_flow(state["id"])
+        with pytest.raises(sqlite.StorageError):
+            next(reader.iter_raw(state["id"]))
+        assert not reader.db.in_transaction
+
+
+@pytest.mark.parametrize(
+    "columns",
+    [
+        "block_id INTEGER",
+        "block_id INTEGER PRIMARY KEY AUTOINCREMENT, raw_lengthINTEGER NOT NULL, payload BLOB NOT NULL",
+    ],
+)
+def test_invalid_block_schema(history_store, columns):
+    history_store.db.execute(f"CREATE TABLE flow_payload_blocks({columns})")
+    with pytest.raises(sqlite.StorageError, match="schema"):
+        sqlite.SQLiteFlowReader(history_store.path)
 
 
 @pytest.fixture
@@ -1364,16 +1631,22 @@ def test_missing_update_and_get_flow_race(tmp_path):
             real = reader.db
 
             class ConcurrentUpdate:
+                @property
+                def in_transaction(self):
+                    return real.in_transaction
+
+                def rollback(self):
+                    real.rollback()
+
                 def execute(self, sql, *args):
                     result = real.execute(sql, *args)
-                    if sql.startswith("SELECT payload_version FROM"):
+                    if sql.startswith("SELECT payload_version,raw_length FROM"):
                         store.db.execute("UPDATE flows SET payload_version=2")
                     return result
 
             reader.db = ConcurrentUpdate()
             try:
-                with pytest.raises(sqlite.StorageError, match="changed"):
-                    reader.get_flow(f.id)
+                assert reader.get_flow(f.id).get_state() == f.get_state()
             finally:
                 reader.db = real
 

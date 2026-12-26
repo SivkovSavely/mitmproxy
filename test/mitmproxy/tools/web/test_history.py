@@ -1289,6 +1289,16 @@ class TestHistory(tornado.testing.AsyncHTTPTestCase):
         assert response.code == 200, response.body
         return json.loads(response.body)
 
+    def test_packed_metadata_survives_history_refresh(self):
+        assert self.page()["rows"][0]["payload_version"] == 1
+        with sqlite.SQLiteFlowStore(self.path) as store:
+            for version, codec in [(3, "zstd-block"), (4, "zstd-cdc")]:
+                store.db.execute(
+                    "UPDATE flows SET payload_version=?,codec=?,payload=zeroblob(48) WHERE flow_id='b'",
+                    (version, codec),
+                )
+                assert self.page()["rows"][0]["payload_version"] == version
+
     def test_metadata_merge_and_state(self):
         result = self.page()
         assert result["count"] == 4
